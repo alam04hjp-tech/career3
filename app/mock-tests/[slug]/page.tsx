@@ -1,7 +1,7 @@
 // File: app/mock-tests/[slug]/page.tsx
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 
@@ -54,21 +54,34 @@ type ExamStage =
   | 'exam-live'
   | 'result-analysis';
 
+interface FullscreenDocument extends Document {
+  webkitFullscreenElement?: Element | null;
+  msFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void>;
+  msExitFullscreen?: () => Promise<void>;
+}
+
+interface FullscreenElement extends HTMLElement {
+  webkitRequestFullscreen?: () => Promise<void>;
+  msRequestFullscreen?: () => Promise<void>;
+}
+
 export default function TakeMockTestPage() {
   const params = useParams();
   const testSlug = params?.slug as string;
 
   // ==========================================
-  // 2. CORE EXAM STATES
+  // 2. CORE EXAM & FULLSCREEN STATES
   // ==========================================
   const [test, setTest] = useState<MockTest | null>(null);
   const [notFound, setNotFound] = useState(false);
 
-  // Flow Stages: Step 1 (General) -> Step 2 (Important + Declaration) -> Step 3 (Live CBT) -> Step 4 (Result)
   const [stage, setStage] = useState<ExamStage>('general-instructions');
   const [instLang, setInstLang] = useState<'HI' | 'EN'>('HI');
   const [defaultLang, setDefaultLang] = useState<'English' | 'Hindi' | ''>('');
   const [declarationChecked, setDeclarationChecked] = useState(false);
+
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   // Live CBT States
   const [currentQIndex, setCurrentQIndex] = useState(0);
@@ -85,7 +98,74 @@ export default function TakeMockTestPage() {
   const [solutionFilter, setSolutionFilter] = useState<'ALL' | 'CORRECT' | 'WRONG' | 'UNATTEMPTED'>('ALL');
 
   // ==========================================
-  // 3. LOAD MOCK TEST FROM LOCALSTORAGE
+  // 3. LOCK BODY SCROLL (HIDES GLOBAL SITE HEADER/FOOTER CLEANLY)
+  // ==========================================
+  useEffect(() => {
+    const originalOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = originalOverflow;
+    };
+  }, []);
+
+  // ==========================================
+  // 4. FULLSCREEN API HELPERS & LISTENER
+  // ==========================================
+  const enterFullscreen = useCallback(async () => {
+    try {
+      const el = document.documentElement as FullscreenElement;
+      if (el.requestFullscreen) {
+        await el.requestFullscreen();
+      } else if (el.webkitRequestFullscreen) {
+        await el.webkitRequestFullscreen();
+      } else if (el.msRequestFullscreen) {
+        await el.msRequestFullscreen();
+      }
+    } catch {
+      // Browser policy fallback if user denies fullscreen
+    }
+  }, []);
+
+  const exitFullscreen = useCallback(async () => {
+    try {
+      const doc = document as FullscreenDocument;
+      if (doc.fullscreenElement && doc.exitFullscreen) {
+        await doc.exitFullscreen();
+      } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+        await doc.webkitExitFullscreen();
+      } else if (doc.msFullscreenElement && doc.msExitFullscreen) {
+        await doc.msExitFullscreen();
+      }
+    } catch {
+      // Ignore if already exited
+    }
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    if (isFullscreen) {
+      exitFullscreen();
+    } else {
+      enterFullscreen();
+    }
+  }, [isFullscreen, enterFullscreen, exitFullscreen]);
+
+  useEffect(() => {
+    const handleFsChange = () => {
+      const doc = document as FullscreenDocument;
+      const activeEl = doc.fullscreenElement || doc.webkitFullscreenElement || doc.msFullscreenElement;
+      setIsFullscreen(Boolean(activeEl));
+    };
+
+    document.addEventListener('fullscreenchange', handleFsChange);
+    document.addEventListener('webkitfullscreenchange', handleFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFsChange);
+      document.removeEventListener('webkitfullscreenchange', handleFsChange);
+    };
+  }, []);
+
+  // ==========================================
+  // 5. LOAD MOCK TEST FROM LOCALSTORAGE
   // ==========================================
   useEffect(() => {
     try {
@@ -111,8 +191,14 @@ export default function TakeMockTestPage() {
   }, [testSlug]);
 
   // ==========================================
-  // 4. LIVE COUNTDOWN TIMER (RUNS ONLY IN 'exam-live')
+  // 6. FINAL SUBMIT HANDLER & LIVE COUNTDOWN TIMER
   // ==========================================
+  const finishAndSubmitExam = useCallback(() => {
+    setShowSubmitModal(false);
+    setStage('result-analysis');
+    exitFullscreen();
+  }, [exitFullscreen]);
+
   useEffect(() => {
     if (!test || stage !== 'exam-live' || timeLeft <= 0) return;
 
@@ -120,7 +206,7 @@ export default function TakeMockTestPage() {
       setTimeLeft((prev) => {
         if (prev <= 1) {
           clearInterval(timer);
-          setStage('result-analysis');
+          finishAndSubmitExam();
           return 0;
         }
         return prev - 1;
@@ -128,9 +214,8 @@ export default function TakeMockTestPage() {
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [test, stage, timeLeft]);
+  }, [test, stage, timeLeft, finishAndSubmitExam]);
 
-  // Extract unique sections from questions
   const sections = useMemo(() => {
     if (!test) return ['General Section'];
     const list: string[] = [];
@@ -157,17 +242,15 @@ export default function TakeMockTestPage() {
   };
 
   // ==========================================
-  // 5. TCS iON NAVIGATION & PALETTE HANDLERS
+  // 7. TCS iON NAVIGATION & PALETTE HANDLERS
   // ==========================================
   const jumpToQuestion = (targetIdx: number) => {
     if (!test) return;
     setQStatuses((prev) => {
       const updated = { ...prev };
-      // Update current question if it was still 'not-visited'
       if (updated[currentQIndex] === 'not-visited') {
         updated[currentQIndex] = selectedAnswers[currentQIndex] !== undefined ? 'answered' : 'not-answered';
       }
-      // Mark target question as 'not-answered' if visiting for first time
       if (updated[targetIdx] === 'not-visited') {
         updated[targetIdx] = 'not-answered';
       }
@@ -227,7 +310,7 @@ export default function TakeMockTestPage() {
     setCurrentQIndex(nextIdx);
   };
 
-  const handleStartExam = () => {
+  const handleStartExam = async () => {
     if (!defaultLang) {
       alert('कृपया अपनी डिफ़ॉल्ट भाषा चुनें! / Please select your default exam language!');
       return;
@@ -237,12 +320,12 @@ export default function TakeMockTestPage() {
       return;
     }
     setViewLang(defaultLang);
+    await enterFullscreen();
     setStage('exam-live');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   // ==========================================
-  // 6. PALETTE COUNTS & FINAL SCORE CALCULATION
+  // 8. PALETTE COUNTS & FINAL SCORE CALCULATION
   // ==========================================
   const paletteSummary = useMemo(() => {
     const counts = {
@@ -335,7 +418,6 @@ export default function TakeMockTestPage() {
     };
   }, [test, selectedAnswers, posMark, negMark]);
 
-  // Helper for TCS iON Palette Button Styling
   const getPaletteBadgeStyle = (status: QuestionStatus, isCurrent: boolean) => {
     const ring = isCurrent ? 'ring-2 ring-blue-700 ring-offset-1' : '';
     switch (status) {
@@ -355,7 +437,7 @@ export default function TakeMockTestPage() {
 
   if (notFound) {
     return (
-      <div className="min-h-screen bg-slate-100 text-slate-800 flex flex-col items-center justify-center p-6 font-sans">
+      <div className="fixed inset-0 z-[9999] bg-slate-100 text-slate-800 flex flex-col items-center justify-center p-6 font-sans">
         <div className="bg-white border border-slate-300 rounded-xl p-8 max-w-md w-full text-center shadow-md space-y-4">
           <div className="text-4xl">⚠️</div>
           <h1 className="text-lg font-black text-slate-900">Mock Test Not Found</h1>
@@ -377,7 +459,7 @@ export default function TakeMockTestPage() {
 
   if (!test) {
     return (
-      <div className="min-h-screen bg-white text-slate-800 flex items-center justify-center font-sans">
+      <div className="fixed inset-0 z-[9999] bg-white text-slate-800 flex items-center justify-center font-sans">
         <div className="text-center space-y-2">
           <div className="w-8 h-8 border-4 border-blue-700 border-t-transparent rounded-full animate-spin mx-auto" />
           <p className="text-xs font-bold text-slate-600">Initializing TCS iON Official CBT Environment...</p>
@@ -389,15 +471,15 @@ export default function TakeMockTestPage() {
   const displayTitle = test.testTitle || test.title || 'Official CBT Mock Test';
 
   // ============================================================================
-  // STAGE 1: GENERAL INSTRUCTIONS (सामान्य निर्देश - REAL TCS iON SCREEN 1)
+  // STAGE 1: GENERAL INSTRUCTIONS (सामान्य निर्देश - NO SITE HEADER/FOOTER)
   // ============================================================================
   if (stage === 'general-instructions') {
     return (
-      <div className="min-h-screen bg-white text-slate-900 flex flex-col justify-between font-sans select-none">
-        {/* Official TCS iON Navy Top Bar */}
-        <header className="bg-[#1e3a8a] text-white px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b-2 border-[#172554]">
-          <div className="flex items-center gap-3">
-            <span className="bg-amber-400 text-slate-950 font-black px-2 py-0.5 rounded text-xs tracking-wider">
+      <div className="fixed inset-0 z-[9999] bg-white text-slate-900 flex flex-col font-sans select-none overflow-hidden">
+        {/* Compact CBT Exam Title Strip */}
+        <div className="bg-[#1e3a8a] text-white px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 border-b-2 border-[#172554] shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="bg-amber-400 text-slate-950 font-black px-2 py-0.5 rounded text-xs tracking-wider shrink-0">
               CAREERSATHI CBT
             </span>
             <h1 className="text-sm sm:text-base font-bold truncate">{displayTitle}</h1>
@@ -412,12 +494,18 @@ export default function TakeMockTestPage() {
               <option value="HI">हिन्दी (Hindi)</option>
               <option value="EN">English</option>
             </select>
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="px-2.5 py-1 bg-white/15 hover:bg-white/25 text-white rounded font-bold text-[11px] border border-white/30"
+            >
+              {isFullscreen ? '✕ Exit Full Screen' : '⛶ Full Screen'}
+            </button>
           </div>
-        </header>
+        </div>
 
         {/* Main Instructions Split Layout */}
         <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
-          {/* Left 9 Cols: Scrollable General Instructions */}
           <div className="lg:col-span-9 p-4 sm:p-8 overflow-y-auto space-y-5 text-xs sm:text-sm leading-relaxed border-r border-slate-300">
             <div className="bg-[#e8f1f8] border border-[#b6d4fe] px-4 py-2.5 rounded flex items-center justify-between">
               <h2 className="font-black text-[#1e3a8a] text-sm sm:text-base">
@@ -430,7 +518,9 @@ export default function TakeMockTestPage() {
 
             {instLang === 'HI' ? (
               <div className="space-y-4 text-slate-800">
-                <p className="font-bold">1. परीक्षा की कुल अवधि <span className="text-blue-700 underline">{test.totalTimeMinutes || test.duration} मिनट</span> है।</p>
+                <p className="font-bold">
+                  1. परीक्षा की कुल अवधि <span className="text-blue-700 underline">{test.totalTimeMinutes || test.duration} मिनट</span> है।
+                </p>
                 <p>
                   2. घड़ी सर्वर पर सेट की गई है। आपकी स्क्रीन के दाहिने कोने में सबसे ऊपर काउंटडाउन टाइमर में आपके लिए परीक्षा समाप्त करने के लिए शेष समय दिखाई देगा। जब टाइमर शून्य पर पहुंच जाएगा, तो परीक्षा स्वतः समाप्त हो जाएगी। आपको अपनी परीक्षा को सबमिट करने की आवश्यकता नहीं है।
                 </p>
@@ -440,7 +530,9 @@ export default function TakeMockTestPage() {
               </div>
             ) : (
               <div className="space-y-4 text-slate-800">
-                <p className="font-bold">1. Total duration of this examination is <span className="text-blue-700 underline">{test.totalTimeMinutes || test.duration} minutes</span>.</p>
+                <p className="font-bold">
+                  1. Total duration of this examination is <span className="text-blue-700 underline">{test.totalTimeMinutes || test.duration} minutes</span>.
+                </p>
                 <p>
                   2. The clock will be set at the server. The countdown timer in the top right corner of screen will display the remaining time available for you to complete the examination. When the timer reaches zero, the examination will end by itself.
                 </p>
@@ -551,7 +643,7 @@ export default function TakeMockTestPage() {
           </div>
 
           {/* Right 3 Cols: Candidate Profile Card */}
-          <div className="lg:col-span-3 bg-slate-50 p-6 flex flex-col items-center justify-start border-t lg:border-t-0 border-slate-300 space-y-4">
+          <div className="hidden lg:flex lg:col-span-3 bg-slate-50 p-6 flex-col items-center justify-start space-y-4">
             <div className="w-24 h-28 bg-white border-2 border-slate-300 rounded flex flex-col items-center justify-center shadow-sm">
               <span className="text-4xl">👤</span>
               <span className="text-[10px] text-slate-500 font-bold mt-1">CANDIDATE</span>
@@ -566,36 +658,37 @@ export default function TakeMockTestPage() {
           </div>
         </div>
 
-        {/* Bottom Sticky Bar -> Go to Page 2 */}
-        <footer className="bg-slate-100 border-t border-slate-300 px-6 py-3 flex items-center justify-between">
-          <Link href="/" className="px-4 py-2 bg-white border border-slate-300 text-slate-700 rounded text-xs font-bold hover:bg-slate-200">
+        {/* Bottom Navigation Bar */}
+        <div className="bg-slate-100 border-t border-slate-300 px-6 py-3 flex items-center justify-between shrink-0">
+          <Link
+            href="/"
+            onClick={() => exitFullscreen()}
+            className="px-4 py-2 bg-white border border-slate-300 text-slate-700 rounded text-xs font-bold hover:bg-slate-200"
+          >
             ← Cancel &amp; Exit
           </Link>
           <button
             type="button"
-            onClick={() => {
-              setStage('specific-instructions');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
+            onClick={() => setStage('specific-instructions')}
             className="px-6 py-2.5 bg-[#286090] hover:bg-[#1e3a8a] text-white font-bold text-xs sm:text-sm rounded shadow"
           >
             Next (आगे बढ़ें) &gt;
           </button>
-        </footer>
+        </div>
       </div>
     );
   }
 
   // ============================================================================
-  // STAGE 2: IMPORTANT INSTRUCTIONS, MARKING SCHEME & DECLARATION (महत्वपूर्ण निर्देश एवं घोषणा)
+  // STAGE 2: IMPORTANT INSTRUCTIONS, MARKING SCHEME & DECLARATION
   // ============================================================================
   if (stage === 'specific-instructions') {
     return (
-      <div className="min-h-screen bg-white text-slate-900 flex flex-col justify-between font-sans select-none">
+      <div className="fixed inset-0 z-[9999] bg-white text-slate-900 flex flex-col font-sans select-none overflow-hidden">
         {/* Top Bar */}
-        <header className="bg-[#1e3a8a] text-white px-4 sm:px-6 py-2.5 flex items-center justify-between border-b-2 border-[#172554]">
-          <div className="flex items-center gap-3">
-            <span className="bg-amber-400 text-slate-950 font-black px-2 py-0.5 rounded text-xs">
+        <div className="bg-[#1e3a8a] text-white px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 border-b-2 border-[#172554] shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="bg-amber-400 text-slate-950 font-black px-2 py-0.5 rounded text-xs shrink-0">
               CAREERSATHI CBT
             </span>
             <h1 className="text-sm sm:text-base font-bold truncate">{displayTitle}</h1>
@@ -610,12 +703,18 @@ export default function TakeMockTestPage() {
               <option value="HI">हिन्दी (Hindi)</option>
               <option value="EN">English</option>
             </select>
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="px-2.5 py-1 bg-white/15 hover:bg-white/25 text-white rounded font-bold text-[11px] border border-white/30"
+            >
+              {isFullscreen ? '✕ Exit Full Screen' : '⛶ Full Screen'}
+            </button>
           </div>
-        </header>
+        </div>
 
-        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12">
-          {/* Left 9 Cols: Exam Pattern, Negative Marking & Declaration */}
-          <div className="lg:col-span-9 p-4 sm:p-8 space-y-6 text-xs sm:text-sm border-r border-slate-300 flex flex-col justify-between">
+        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
+          <div className="lg:col-span-9 p-4 sm:p-8 overflow-y-auto space-y-6 text-xs sm:text-sm border-r border-slate-300 flex flex-col justify-between">
             <div className="space-y-5">
               <div className="bg-[#e8f1f8] border border-[#b6d4fe] px-4 py-2.5 rounded">
                 <h2 className="font-black text-[#1e3a8a] text-sm sm:text-base">
@@ -737,8 +836,7 @@ export default function TakeMockTestPage() {
             </div>
           </div>
 
-          {/* Right 3 Cols: Candidate Profile */}
-          <div className="lg:col-span-3 bg-slate-50 p-6 flex flex-col items-center justify-start space-y-4">
+          <div className="hidden lg:flex lg:col-span-3 bg-slate-50 p-6 flex-col items-center justify-start space-y-4">
             <div className="w-24 h-28 bg-white border-2 border-slate-300 rounded flex flex-col items-center justify-center shadow-sm">
               <span className="text-4xl">👤</span>
               <span className="text-[10px] text-slate-500 font-bold mt-1">CANDIDATE</span>
@@ -750,8 +848,8 @@ export default function TakeMockTestPage() {
           </div>
         </div>
 
-        {/* Bottom Bar with Previous & "I am ready to begin" */}
-        <footer className="bg-slate-100 border-t border-slate-300 px-4 sm:px-8 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        {/* Bottom Action Bar */}
+        <div className="bg-slate-100 border-t border-slate-300 px-4 sm:px-8 py-3.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <button
             type="button"
             onClick={() => setStage('general-instructions')}
@@ -769,21 +867,21 @@ export default function TakeMockTestPage() {
                 : 'bg-slate-300 text-slate-500 cursor-not-allowed'
             }`}
           >
-            I am ready to begin (मैं परीक्षा शुरू करने के लिए तैयार हूँ) &gt;
+            ⛶ I am ready to begin (Full Screen परीक्षा शुरू करें) &gt;
           </button>
-        </footer>
+        </div>
       </div>
     );
   }
 
   // ============================================================================
-  // STAGE 3: LIVE GOVERNMENT CBT EXAM INTERFACE (WHITE & OFFICIAL BLUE TCS iON VIEW)
+  // STAGE 3: LIVE GOVERNMENT CBT EXAM INTERFACE (FULL-SCREEN, NO HEADER/FOOTER)
   // ============================================================================
   if (stage === 'exam-live' && currentQuestion) {
     return (
-      <div className="min-h-screen bg-white text-slate-900 flex flex-col justify-between font-sans select-none">
-        {/* 1. TOP TCS iON OFFICIAL HEADER */}
-        <header className="bg-[#1e3a8a] text-white px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-[#172554] sticky top-0 z-40">
+      <div className="fixed inset-0 z-[9999] bg-white text-slate-900 flex flex-col font-sans select-none overflow-hidden">
+        {/* 1. SLIM CBT EXAM CONTROL BAR (WITH EXIT / ENTER FULLSCREEN) */}
+        <div className="bg-[#1e3a8a] text-white px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-[#172554] shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="bg-amber-400 text-slate-950 font-black px-2 py-0.5 rounded text-[11px] shrink-0">
               TCS iON CBT
@@ -799,6 +897,19 @@ export default function TakeMockTestPage() {
             >
               📄 Question Paper
             </button>
+
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className={`px-2.5 py-1 rounded font-black text-[11px] border transition ${
+                isFullscreen
+                  ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-400'
+                  : 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-400'
+              }`}
+            >
+              {isFullscreen ? '✕ Exit Full Screen' : '⛶ Full Screen'}
+            </button>
+
             <button
               type="button"
               onClick={() => setMobilePaletteOpen(!mobilePaletteOpen)}
@@ -807,10 +918,10 @@ export default function TakeMockTestPage() {
               🔢 Palette ({paletteSummary.answered}/{test.questions.length})
             </button>
           </div>
-        </header>
+        </div>
 
-        {/* 2. SUB-HEADER: SECTION TABS & LIVE TIMER */}
-        <div className="bg-[#f1f5f9] border-b border-slate-300 px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2">
+        {/* 2. SECTION TABS & LIVE TIMER */}
+        <div className="bg-[#f1f5f9] border-b border-slate-300 px-3 sm:px-5 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-1.5 overflow-x-auto py-0.5">
             <span className="text-[11px] font-bold text-slate-500 mr-1 shrink-0">Sections:</span>
             {sections.map((secName) => {
@@ -825,7 +936,7 @@ export default function TakeMockTestPage() {
                   onClick={() => {
                     if (firstQIdx !== -1) jumpToQuestion(firstQIdx);
                   }}
-                  className={`px-3 py-1.5 rounded text-xs font-bold shrink-0 border transition ${
+                  className={`px-3 py-1 rounded text-xs font-bold shrink-0 border transition ${
                     isActiveSec
                       ? 'bg-[#286090] text-white border-[#1e3a8a] shadow-sm'
                       : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-200'
@@ -837,7 +948,6 @@ export default function TakeMockTestPage() {
             })}
           </div>
 
-          {/* Official Timer Pill */}
           <div
             className={`px-3.5 py-1 rounded border font-black text-xs sm:text-sm flex items-center gap-2 ${
               timeLeft < 300
@@ -850,101 +960,97 @@ export default function TakeMockTestPage() {
           </div>
         </div>
 
-        {/* 3. MAIN SPLIT EXAM WORKSPACE (LEFT QUESTION CANVAS + RIGHT PALETTE) */}
-        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 relative">
+        {/* 3. MAIN SPLIT EXAM WORKSPACE */}
+        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 relative overflow-hidden">
           {/* LEFT 9 COLS: WHITE QUESTION CANVAS */}
-          <div className="lg:col-span-9 flex flex-col justify-between bg-white border-r border-slate-300">
-            <div>
-              {/* Question Info Strip (Question No, Marks, Language Switcher) */}
-              <div className="bg-[#e8f1f8] border-b border-[#b6d4fe] px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-3">
-                  <span className="font-black text-[#1e3a8a] text-sm">
-                    Question No. {currentQIndex + 1}
+          <div className="lg:col-span-9 flex flex-col justify-between bg-white border-r border-slate-300 overflow-hidden">
+            {/* Question Info Strip */}
+            <div className="bg-[#e8f1f8] border-b border-[#b6d4fe] px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+              <div className="flex items-center gap-3">
+                <span className="font-black text-[#1e3a8a] text-sm">
+                  Question No. {currentQIndex + 1}
+                </span>
+                {currentQuestion.difficulty && (
+                  <span className="px-2 py-0.5 bg-white border border-slate-300 rounded text-[10px] font-bold text-slate-600">
+                    Level: {currentQuestion.difficulty}
                   </span>
-                  {currentQuestion.difficulty && (
-                    <span className="px-2 py-0.5 bg-white border border-slate-300 rounded text-[10px] font-bold text-slate-600">
-                      Level: {currentQuestion.difficulty}
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-4">
-                  <div className="flex items-center gap-2 font-bold">
-                    <span className="text-slate-600">Marks:</span>
-                    <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded border border-emerald-300">
-                      +{posMark}
-                    </span>
-                    <span className="px-2 py-0.5 bg-red-100 text-red-700 rounded border border-red-300">
-                      -{negMark}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-slate-600 font-semibold">View In:</span>
-                    <select
-                      value={viewLang}
-                      onChange={(e) => setViewLang(e.target.value as 'English' | 'Hindi')}
-                      className="bg-white border border-slate-300 rounded px-2 py-0.5 font-bold text-slate-800 outline-none"
-                    >
-                      <option value="English">English</option>
-                      <option value="Hindi">Hindi</option>
-                    </select>
-                  </div>
-                </div>
+                )}
               </div>
 
-              {/* Question Body & Options */}
-              <div className="p-4 sm:p-8 space-y-6 max-w-4xl">
-                <div className="text-sm sm:text-base font-semibold text-slate-900 leading-relaxed whitespace-pre-line">
-                  {viewLang === 'Hindi' && currentQuestion.questionTextHi
-                    ? currentQuestion.questionTextHi
-                    : currentQuestion.questionText}
+              <div className="flex items-center gap-4">
+                <div className="flex items-center gap-2 font-bold">
+                  <span className="text-slate-600">Marks:</span>
+                  <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded border border-emerald-300">
+                    +{posMark}
+                  </span>
+                  <span className="px-2 py-0.5 bg-red-100 text-red-700 rounded border border-red-300">
+                    -{negMark}
+                  </span>
                 </div>
 
-                {/* Diagram / Geometry Figure / Chart Image */}
-                {currentQuestion.imageUrl && (
-                  <div className="my-4 p-3 bg-slate-50 border border-slate-200 rounded-lg inline-block">
-                    <img
-                      src={currentQuestion.imageUrl}
-                      alt={`Question ${currentQIndex + 1} Figure`}
-                      className="max-h-64 w-auto object-contain rounded mx-auto"
-                    />
-                  </div>
-                )}
-
-                {/* 4 Radio Options (Classic White CBT Style) */}
-                <div className="space-y-3 pt-2">
-                  {currentQuestion.options.map((opt, optIdx) => {
-                    const isSelected = selectedAnswers[currentQIndex] === optIdx;
-                    const optLetter = String.fromCharCode(65 + optIdx);
-                    return (
-                      <label
-                        key={optIdx}
-                        onClick={() => handleOptionSelect(optIdx)}
-                        className={`flex items-start gap-3 p-3.5 rounded-lg border cursor-pointer transition text-xs sm:text-sm ${
-                          isSelected
-                            ? 'bg-blue-50/90 border-blue-600 text-slate-950 font-bold shadow-sm'
-                            : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50'
-                        }`}
-                      >
-                        <input
-                          type="radio"
-                          name={`question-${currentQIndex}`}
-                          checked={isSelected}
-                          onChange={() => handleOptionSelect(optIdx)}
-                          className="mt-0.5 w-4 h-4 accent-blue-700 shrink-0 cursor-pointer"
-                        />
-                        <span className="font-bold text-slate-600 shrink-0">({optLetter})</span>
-                        <span className="leading-relaxed">{opt}</span>
-                      </label>
-                    );
-                  })}
+                <div className="flex items-center gap-1.5">
+                  <span className="text-slate-600 font-semibold">View In:</span>
+                  <select
+                    value={viewLang}
+                    onChange={(e) => setViewLang(e.target.value as 'English' | 'Hindi')}
+                    className="bg-white border border-slate-300 rounded px-2 py-0.5 font-bold text-slate-800 outline-none"
+                  >
+                    <option value="English">English</option>
+                    <option value="Hindi">Hindi</option>
+                  </select>
                 </div>
               </div>
             </div>
 
+            {/* Scrollable Question Body & Options */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-8 space-y-6 max-w-4xl">
+              <div className="text-sm sm:text-base font-semibold text-slate-900 leading-relaxed whitespace-pre-line">
+                {viewLang === 'Hindi' && currentQuestion.questionTextHi
+                  ? currentQuestion.questionTextHi
+                  : currentQuestion.questionText}
+              </div>
+
+              {currentQuestion.imageUrl && (
+                <div className="my-4 p-3 bg-slate-50 border border-slate-200 rounded-lg inline-block">
+                  <img
+                    src={currentQuestion.imageUrl}
+                    alt={`Question ${currentQIndex + 1} Figure`}
+                    className="max-h-64 w-auto object-contain rounded mx-auto"
+                  />
+                </div>
+              )}
+
+              <div className="space-y-3 pt-2">
+                {currentQuestion.options.map((opt, optIdx) => {
+                  const isSelected = selectedAnswers[currentQIndex] === optIdx;
+                  const optLetter = String.fromCharCode(65 + optIdx);
+                  return (
+                    <label
+                      key={optIdx}
+                      onClick={() => handleOptionSelect(optIdx)}
+                      className={`flex items-start gap-3 p-3.5 rounded-lg border cursor-pointer transition text-xs sm:text-sm ${
+                        isSelected
+                          ? 'bg-blue-50/90 border-blue-600 text-slate-950 font-bold shadow-sm'
+                          : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name={`question-${currentQIndex}`}
+                        checked={isSelected}
+                        onChange={() => handleOptionSelect(optIdx)}
+                        className="mt-0.5 w-4 h-4 accent-blue-700 shrink-0 cursor-pointer"
+                      />
+                      <span className="font-bold text-slate-600 shrink-0">({optLetter})</span>
+                      <span className="leading-relaxed">{opt}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
             {/* Bottom TCS iON Action Buttons Bar */}
-            <div className="bg-slate-100 border-t border-slate-300 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="bg-slate-100 border-t border-slate-300 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-2 shrink-0">
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -983,14 +1089,13 @@ export default function TakeMockTestPage() {
             </div>
           </div>
 
-          {/* RIGHT 3 COLS: CANDIDATE INFO & TCS iON QUESTION PALETTE */}
+          {/* RIGHT 3 COLS: CANDIDATE INFO & QUESTION PALETTE */}
           <aside
             className={`${
               mobilePaletteOpen ? 'fixed inset-0 z-50 bg-white overflow-y-auto p-4' : 'hidden lg:flex'
-            } lg:col-span-3 bg-[#f8fafc] flex-col justify-between border-l border-slate-300`}
+            } lg:col-span-3 bg-[#f8fafc] flex-col justify-between border-l border-slate-300 overflow-hidden`}
           >
-            <div className="space-y-3 p-3.5">
-              {/* Mobile Close Button */}
+            <div className="space-y-3 p-3.5 overflow-y-auto flex-1">
               {mobilePaletteOpen && (
                 <div className="flex justify-between items-center border-b border-slate-300 pb-2 lg:hidden">
                   <span className="font-black text-sm text-slate-900">Question Palette</span>
@@ -1057,7 +1162,7 @@ export default function TakeMockTestPage() {
                 Choose a Question
               </div>
 
-              {/* Scrollable Number Grid */}
+              {/* Number Grid */}
               <div className="bg-[#e8f1f8] p-3 rounded-b border border-[#b6d4fe] max-h-64 overflow-y-auto grid grid-cols-5 gap-2">
                 {test.questions.map((q, idx) => {
                   const status = qStatuses[idx] || 'not-visited';
@@ -1085,7 +1190,7 @@ export default function TakeMockTestPage() {
             </div>
 
             {/* Submit Final Exam Button */}
-            <div className="p-3.5 bg-slate-200 border-t border-slate-300">
+            <div className="p-3.5 bg-slate-200 border-t border-slate-300 shrink-0">
               <button
                 type="button"
                 onClick={() => setShowSubmitModal(true)}
@@ -1097,9 +1202,9 @@ export default function TakeMockTestPage() {
           </aside>
         </div>
 
-        {/* SUBMIT CONFIRMATION SUMMARY MODAL (REAL TCS iON EXAM SUMMARY) */}
+        {/* SUBMIT CONFIRMATION SUMMARY MODAL */}
         {showSubmitModal && (
-          <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="fixed inset-0 z-[10000] bg-slate-900/60 flex items-center justify-center p-4">
             <div className="bg-white border border-slate-300 rounded-xl max-w-lg w-full p-6 shadow-2xl space-y-5 text-xs sm:text-sm">
               <div className="border-b border-slate-200 pb-3 flex items-center justify-between">
                 <h3 className="text-base font-black text-[#1e3a8a]">📋 Exam Submission Summary</h3>
@@ -1155,11 +1260,7 @@ export default function TakeMockTestPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setShowSubmitModal(false);
-                    setStage('result-analysis');
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
-                  }}
+                  onClick={finishAndSubmitExam}
                   className="px-6 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-black shadow"
                 >
                   Yes, Final Submit ✓
@@ -1171,7 +1272,7 @@ export default function TakeMockTestPage() {
 
         {/* FULL QUESTION PAPER MODAL */}
         {showQuestionPaperModal && (
-          <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="fixed inset-0 z-[10000] bg-slate-900/60 flex items-center justify-center p-4">
             <div className="bg-white border border-slate-300 rounded-xl max-w-3xl w-full max-h-[85vh] flex flex-col shadow-2xl">
               <div className="p-4 bg-[#1e3a8a] text-white rounded-t-xl flex items-center justify-between">
                 <h3 className="font-bold text-sm">📄 Complete Question Paper — {displayTitle}</h3>
@@ -1218,9 +1319,9 @@ export default function TakeMockTestPage() {
   const timeSpentSecs = Math.max(0, totalDurationSecs - timeLeft);
 
   return (
-    <div className="min-h-screen bg-slate-100 text-slate-900 font-sans pb-12">
-      {/* Top Result Header */}
-      <header className="bg-[#1e3a8a] text-white px-4 sm:px-8 py-4 shadow-md">
+    <div className="fixed inset-0 z-[9999] bg-slate-100 text-slate-900 font-sans overflow-y-auto pb-12">
+      {/* Compact Result Action Bar */}
+      <div className="bg-[#1e3a8a] text-white px-4 sm:px-8 py-4 shadow-md sticky top-0 z-30">
         <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
           <div>
             <span className="text-[10px] bg-emerald-400 text-slate-950 font-black px-2 py-0.5 rounded uppercase">
@@ -1228,7 +1329,7 @@ export default function TakeMockTestPage() {
             </span>
             <h1 className="text-lg sm:text-xl font-black mt-1">{displayTitle}</h1>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button
               type="button"
               onClick={() => {
@@ -1248,13 +1349,14 @@ export default function TakeMockTestPage() {
             </button>
             <Link
               href="/"
+              onClick={() => exitFullscreen()}
               className="px-4 py-2 bg-white/15 hover:bg-white/25 text-white rounded-lg text-xs font-bold"
             >
               ← Homepage
             </Link>
           </div>
         </div>
-      </header>
+      </div>
 
       <main className="max-w-5xl mx-auto p-4 sm:p-6 space-y-6">
         {/* 1. OVERALL SCORECARD CARDS */}
