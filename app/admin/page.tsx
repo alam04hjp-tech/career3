@@ -28,6 +28,11 @@ import {
   sanitizeSeoSlug,
 } from './utils';
 
+import AdminLoginGuard, {
+  ChangeAdminPasswordCard,
+  clearAdminSession,
+  isAdminSessionValid,
+} from './components/AdminLoginGuard';
 import AdminDashboard from './components/AdminDashboard';
 import PostsStudio from './components/PostsStudio';
 import CategoriesStudio from './components/CategoriesStudio';
@@ -36,6 +41,10 @@ import { ProgrammaticSeoTab, ToolsManagerTab } from './components/ToolsAndGrowth
 import { PartnersTab, RbacStaffTab, SettingsBackupTab, StaticPagesTab } from './components/SystemTabs';
 
 export default function ClassicExecutiveAdminCenter() {
+  // Auth Guard States
+  const [authChecked, setAuthChecked] = useState(false);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [quickSearch, setQuickSearch] = useState('');
@@ -63,6 +72,12 @@ export default function ClassicExecutiveAdminCenter() {
   const [partnersList, setPartnersList] = useState<PartnerItem[]>([]);
   const [partnerCourses, setPartnerCourses] = useState<PartnerCourse[]>([]);
 
+  // Check Admin Session on Mount
+  useEffect(() => {
+    setIsAuthenticated(isAdminSessionValid());
+    setAuthChecked(true);
+  }, []);
+
   const hasPermission = useCallback(
     (perm: AdminPermission) => checkStaffPermission(currentStaff.role, perm),
     [currentStaff.role]
@@ -72,7 +87,12 @@ export default function ClassicExecutiveAdminCenter() {
     (action: string, target: string) => {
       const entry: AuditLogItem = {
         id: Date.now().toString() + Math.random().toString(36).slice(2, 5),
-        timestamp: new Date().toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }),
+        timestamp: new Date().toLocaleString('en-IN', {
+          day: '2-digit',
+          month: 'short',
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
         actorName: currentStaff.name,
         actorRole: currentStaff.role,
         action,
@@ -87,20 +107,23 @@ export default function ClassicExecutiveAdminCenter() {
   );
 
   // Persistence Helpers
-  const saveCategories = useCallback((updated: CategoryItem[], currentPosts: Post[] = posts) => {
-    const clean = updated.map((cat) => ({
-      ...cat,
-      slug: sanitizeSeoSlug(cat.slug || cat.name, true),
-      shortIntro: sanitizeSafeHtml(cat.shortIntro),
-      seoBottomContent: sanitizeSafeHtml(cat.seoBottomContent),
-      count:
-        cat.parentId === null
-          ? currentPosts.filter((p) => p.category === cat.name).length
-          : currentPosts.filter((p) => p.subCategory === cat.name).length,
-    }));
-    setCategories(clean);
-    localStorage.setItem('careersathi_categories', JSON.stringify(clean));
-  }, [posts]);
+  const saveCategories = useCallback(
+    (updated: CategoryItem[], currentPosts: Post[] = posts) => {
+      const clean = updated.map((cat) => ({
+        ...cat,
+        slug: sanitizeSeoSlug(cat.slug || cat.name, true),
+        shortIntro: sanitizeSafeHtml(cat.shortIntro),
+        seoBottomContent: sanitizeSafeHtml(cat.seoBottomContent),
+        count:
+          cat.parentId === null
+            ? currentPosts.filter((p) => p.category === cat.name).length
+            : currentPosts.filter((p) => p.subCategory === cat.name).length,
+      }));
+      setCategories(clean);
+      localStorage.setItem('careersathi_categories', JSON.stringify(clean));
+    },
+    [posts]
+  );
 
   const savePosts = useCallback((updated: Post[]) => {
     const clean = updated.map((p) => ({
@@ -232,7 +255,9 @@ export default function ClassicExecutiveAdminCenter() {
       return;
     }
     const latest = readLatestStorage<Post>('careersathi_posts', posts);
-    savePosts(latest.map((p) => (p.id === rev.postId ? { ...rev.snapshot, version: (p.version || 1) + 1 } : p)));
+    savePosts(
+      latest.map((p) => (p.id === rev.postId ? { ...rev.snapshot, version: (p.version || 1) + 1 } : p))
+    );
     logAudit('Rolled Back Post Revision', rev.snapshot.title);
     notify(`Rolled back "${rev.snapshot.title}" to ${rev.savedAt}`, 'success');
   };
@@ -241,7 +266,16 @@ export default function ClassicExecutiveAdminCenter() {
     const payload = {
       exportedAt: new Date().toISOString(),
       platform: 'CareerSathi Enterprise CMS',
-      posts, categories, revisions, pages, mockTests, toolsConfig, staffList, auditLogs, partnersList, partnerCourses,
+      posts,
+      categories,
+      revisions,
+      pages,
+      mockTests,
+      toolsConfig,
+      staffList,
+      auditLogs,
+      partnersList,
+      partnerCourses,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -284,7 +318,12 @@ export default function ClassicExecutiveAdminCenter() {
     { id: 'add-post', label: 'New Post Studio', icon: '➕' },
     { id: 'categories', label: 'Categories & SEO Silo', icon: '🗂️', badge: categories.length },
     { id: 'programmatic-seo', label: 'Programmatic SEO', icon: '🚀' },
-    { id: 'tools-manager', label: 'Student Tools & SEO', icon: '🛠️', badge: `${toolsConfig.filter((t) => t.isActive).length}/${toolsConfig.length}` },
+    {
+      id: 'tools-manager',
+      label: 'Student Tools & SEO',
+      icon: '🛠️',
+      badge: `${toolsConfig.filter((t) => t.isActive).length}/${toolsConfig.length}`,
+    },
     { id: 'mock-tests', label: 'CBT Mock Tests', icon: '🎯', badge: mockTests.length },
     { id: 'partners-approval', label: 'Partners & Courses', icon: '🏛️', badge: pendingPartnersCount || undefined },
     { id: 'pages', label: 'Static & Legal Pages', icon: '📄', badge: pages.length },
@@ -296,17 +335,44 @@ export default function ClassicExecutiveAdminCenter() {
   const qLower = quickSearch.trim().toLowerCase();
   const quickHits = qLower
     ? [
-        ...navItems.filter((n) => n.label.toLowerCase().includes(qLower)).map((n) => ({ label: `Go to ${n.label}`, action: () => setActiveTab(n.id) })),
-        ...posts.filter((p) => p.title.toLowerCase().includes(qLower)).slice(0, 3).map((p) => ({
-          label: `Edit Post: ${p.title}`,
-          action: () => { setEditingPost(p); setActiveTab('add-post'); },
-        })),
-        ...mockTests.filter((m) => (m.testTitle || m.title).toLowerCase().includes(qLower)).slice(0, 2).map((m) => ({
-          label: `Edit Mock: ${m.testTitle || m.title}`,
-          action: () => { setEditingTest(m); setActiveTab('add-mock-test'); },
-        })),
+        ...navItems
+          .filter((n) => n.label.toLowerCase().includes(qLower))
+          .map((n) => ({ label: `Go to ${n.label}`, action: () => setActiveTab(n.id) })),
+        ...posts
+          .filter((p) => p.title.toLowerCase().includes(qLower))
+          .slice(0, 3)
+          .map((p) => ({
+            label: `Edit Post: ${p.title}`,
+            action: () => {
+              setEditingPost(p);
+              setActiveTab('add-post');
+            },
+          })),
+        ...mockTests
+          .filter((m) => (m.testTitle || m.title).toLowerCase().includes(qLower))
+          .slice(0, 2)
+          .map((m) => ({
+            label: `Edit Mock: ${m.testTitle || m.title}`,
+            action: () => {
+              setEditingTest(m);
+              setActiveTab('add-mock-test');
+            },
+          })),
       ].slice(0, 6)
     : [];
+
+  // Auth Guard Render (Placed strictly after all Hooks)
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-[#f8fafc] flex items-center justify-center">
+        <div className="w-7 h-7 border-4 border-blue-900 border-t-transparent rounded-full animate-spin" />
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return <AdminLoginGuard onSuccess={() => setIsAuthenticated(true)} />;
+  }
 
   return (
     <div className="min-h-screen bg-[#f8fafc] text-slate-900 flex font-sans">
@@ -324,7 +390,13 @@ export default function ClassicExecutiveAdminCenter() {
               </h2>
               <p className="text-[11px] text-slate-400">Classic Executive CMS v5.0</p>
             </div>
-            <button type="button" onClick={() => setMobileMenuOpen(false)} className="md:hidden text-slate-400 text-sm font-bold">✕</button>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(false)}
+              className="md:hidden text-slate-400 text-sm font-bold"
+            >
+              ✕
+            </button>
           </div>
 
           {/* Active Staff Role Switcher */}
@@ -344,7 +416,9 @@ export default function ClassicExecutiveAdminCenter() {
               className="w-full p-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-semibold text-xs outline-none"
             >
               {staffList.map((st) => (
-                <option key={st.id} value={st.id}>👤 {st.name}</option>
+                <option key={st.id} value={st.id}>
+                  👤 {st.name}
+                </option>
               ))}
             </select>
           </div>
@@ -375,7 +449,11 @@ export default function ClassicExecutiveAdminCenter() {
                     <span>{item.label}</span>
                   </span>
                   {item.badge !== undefined && (
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${isActive ? 'bg-blue-950 text-blue-100' : 'bg-slate-800 text-slate-300'}`}>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        isActive ? 'bg-blue-950 text-blue-100' : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
                       {item.badge}
                     </span>
                   )}
@@ -385,13 +463,23 @@ export default function ClassicExecutiveAdminCenter() {
           </nav>
         </div>
 
-        <div className="pt-4 border-t border-slate-800">
+        <div className="pt-4 border-t border-slate-800 space-y-2">
           <Link
             href="/"
             className="block text-center w-full py-2.5 bg-white hover:bg-slate-100 text-slate-900 text-xs rounded-xl font-bold transition shadow-sm"
           >
             🌐 Open Live Portal ↗
           </Link>
+          <button
+            type="button"
+            onClick={() => {
+              clearAdminSession();
+              setIsAuthenticated(false);
+            }}
+            className="block text-center w-full py-2.5 bg-rose-950/70 hover:bg-rose-900 text-rose-200 border border-rose-800/60 text-xs rounded-xl font-bold transition"
+          >
+            🔒 Lock / Logout Admin
+          </button>
         </div>
       </aside>
 
@@ -457,7 +545,9 @@ export default function ClassicExecutiveAdminCenter() {
             }`}
           >
             <span>{toast.msg}</span>
-            <button type="button" onClick={() => setToast(null)} className="opacity-70 hover:opacity-100 ml-2">✕</button>
+            <button type="button" onClick={() => setToast(null)} className="opacity-70 hover:opacity-100 ml-2">
+              ✕
+            </button>
           </div>
         )}
 
@@ -474,8 +564,14 @@ export default function ClassicExecutiveAdminCenter() {
               revisions={revisions}
               pendingPartnersCount={pendingPartnersCount}
               onNavigate={setActiveTab}
-              onNewPost={() => { setEditingPost(null); setActiveTab('add-post'); }}
-              onNewMockTest={() => { setEditingTest(null); setActiveTab('add-mock-test'); }}
+              onNewPost={() => {
+                setEditingPost(null);
+                setActiveTab('add-post');
+              }}
+              onNewMockTest={() => {
+                setEditingTest(null);
+                setActiveTab('add-mock-test');
+              }}
               onRollbackRevision={handleRollbackRevision}
             />
           )}
@@ -490,8 +586,14 @@ export default function ClassicExecutiveAdminCenter() {
               editingPost={editingPost}
               hasPermission={hasPermission}
               onSwitchMode={(m) => setActiveTab(m === 'list' ? 'posts' : 'add-post')}
-              onStartCreate={() => { setEditingPost(null); setActiveTab('add-post'); }}
-              onStartEdit={(p) => { setEditingPost(p); setActiveTab('add-post'); }}
+              onStartCreate={() => {
+                setEditingPost(null);
+                setActiveTab('add-post');
+              }}
+              onStartEdit={(p) => {
+                setEditingPost(p);
+                setActiveTab('add-post');
+              }}
               onOpenCategories={() => setActiveTab('categories')}
               onSavePosts={savePosts}
               onSaveRevisions={saveRevisions}
@@ -539,8 +641,14 @@ export default function ClassicExecutiveAdminCenter() {
               editingTest={editingTest}
               hasPermission={hasPermission}
               onSwitchMode={(m) => setActiveTab(m === 'list' ? 'mock-tests' : 'add-mock-test')}
-              onStartCreate={() => { setEditingTest(null); setActiveTab('add-mock-test'); }}
-              onStartEdit={(t) => { setEditingTest(t); setActiveTab('add-mock-test'); }}
+              onStartCreate={() => {
+                setEditingTest(null);
+                setActiveTab('add-mock-test');
+              }}
+              onStartEdit={(t) => {
+                setEditingTest(t);
+                setActiveTab('add-mock-test');
+              }}
               onSaveMockTests={saveMockTests}
               onAudit={logAudit}
               onNotify={notify}
@@ -552,8 +660,14 @@ export default function ClassicExecutiveAdminCenter() {
               partnersList={partnersList}
               partnerCourses={partnerCourses}
               hasPermission={hasPermission}
-              onUpdatePartners={(up) => { setPartnersList(up); localStorage.setItem('careersathi_partners', JSON.stringify(up)); }}
-              onUpdateCourses={(up) => { setPartnerCourses(up); localStorage.setItem('careersathi_partner_courses', JSON.stringify(up)); }}
+              onUpdatePartners={(up) => {
+                setPartnersList(up);
+                localStorage.setItem('careersathi_partners', JSON.stringify(up));
+              }}
+              onUpdateCourses={(up) => {
+                setPartnerCourses(up);
+                localStorage.setItem('careersathi_partner_courses', JSON.stringify(up));
+              }}
               onAudit={logAudit}
               onNotify={notify}
             />
@@ -575,7 +689,18 @@ export default function ClassicExecutiveAdminCenter() {
           )}
 
           {activeTab === 'settings-backup' && (
-            <SettingsBackupTab onExportBackup={handleExportFullBackup} onImportBackup={handleImportBackup} />
+            <div className="space-y-6 max-w-4xl">
+              <ChangeAdminPasswordCard
+                onChanged={(msg) => {
+                  logAudit('Changed Admin Password', 'Security Settings');
+                  notify(msg, 'success');
+                }}
+              />
+              <SettingsBackupTab
+                onExportBackup={handleExportFullBackup}
+                onImportBackup={handleImportBackup}
+              />
+            </div>
           )}
         </main>
       </div>
